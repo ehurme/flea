@@ -372,6 +372,21 @@ ui <- fluidPage(
                      downloadButton("downloadAccAligned", "Export aligned ACC data (CSV)")
                    )
                  ),
+                 h4("Clock sync (estimate offset from recorded times)"),
+                 helpText("Times as HH:MM:SS or HH:MM:SS.sss. Sync frame uses the same frame numbering ",
+                          "as the track CSV (60 fps). If no phone-in-video frame is given, the camera ",
+                          "start time is used as track frame 0 (assumes camera clock = phone clock)."),
+                 fluidRow(
+                   column(3, textInput("syncActivation", "Tag activation (phone time)", placeholder = "14:03:12")),
+                   column(3, numericInput("syncDelay", "Activation -> ACC start delay (s)", value = 30, step = 1)),
+                   column(3, numericInput("syncFrame", "Frame showing phone", value = NA, min = 0, step = 1)),
+                   column(3, textInput("syncPhoneAtFrame", "Phone time in that frame", placeholder = "14:05:40.5"))
+                 ),
+                 fluidRow(
+                   column(3, textInput("syncVideoStart", "Video start (camera time)", placeholder = "14:05:01")),
+                   column(6, verbatimTextOutput("syncSummary")),
+                   column(3, actionButton("syncApply", "Use estimated offset"))
+                 ),
                  plotlyOutput("accAlignPlot", height = "500px"),
                  hr(),
                  h4("Merged ACC + 3D exports"),
@@ -425,7 +440,7 @@ server <- function(input, output, session) {
       mutate(dx = x - lag(x),
              dy = y - lag(y),
              dz = z - lag(z),
-             dt = (frame - lag(frame)) * (1/30),
+             dt = (frame - lag(frame)) * (1/60),
              speed = sqrt(dx^2 + dy^2 + dz^2)/dt,
              heading = atan2(dy, dx)) %>%
       ungroup()
@@ -736,7 +751,7 @@ server <- function(input, output, session) {
   straightFlights <- reactive({
     df <- filtered()
     req(nrow(df) > 0)
-    fps <- 30  # matches the fixed frame-rate assumed elsewhere (dt = 1/30)
+    fps <- 60  # matches the fixed frame-rate assumed elsewhere (dt = 1/60)
     win_frames <- max(round(1 * fps), 2)
     max_elev_change <- req(input$maxElevChange)
     min_duration <- req(input$minDuration)
@@ -874,7 +889,7 @@ server <- function(input, output, session) {
 
   # ---- Accelerometer (FleaTag) import & alignment ----
   # Same offset/sampling-rate correction as R/align_boris_flea_shiny.R, just
-  # aligned against this app's track (frame/30 -> seconds) instead of BORIS.
+  # aligned against this app's track (frame/60 -> seconds) instead of BORIS.
 
   accRaw <- reactive({
     req(input$accFile)
@@ -909,8 +924,8 @@ server <- function(input, output, session) {
   })
 
   # Aligned ACC metrics resampled onto the track's frame grid (frame =
-  # time_aligned_s * 30, the same track-time axis used by accAlignPlot).
-  # ACC usually samples faster than 30 fps, so each frame gets the mean of
+  # time_aligned_s * 60, the same track-time axis used by accAlignPlot).
+  # ACC usually samples faster than 60 fps, so each frame gets the mean of
   # the ACC samples that fall in it; if it samples slower, frames between
   # ACC samples are linearly interpolated. Frames outside the ACC recording
   # stay NA. Returns NULL (no overlay) until an ACC file is loaded/aligned,
@@ -925,7 +940,7 @@ server <- function(input, output, session) {
     src <- intersect(unname(acc_metric_choices), names(acc))
     binned <- acc %>%
       mutate(is_flying = as.numeric(is_flying),
-             frame = round(time_aligned_s * 30)) %>%
+             frame = round(time_aligned_s * 60)) %>%
       group_by(frame) %>%
       summarise(across(all_of(src), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
       mutate(across(all_of(src), ~ ifelse(is.nan(.x), NA_real_, .x)))
@@ -972,7 +987,7 @@ server <- function(input, output, session) {
     trk <- trk %>% filter(keypoint %in% input$keypoint)
     req(nrow(trk) > 0)
 
-    track_time <- trk$frame / 30
+    track_time <- trk$frame / 60
     acc_time <- acc$timeSeconds
     max_time <- max(max(track_time, na.rm = TRUE), max(acc_time, na.rm = TRUE))
 
@@ -1015,6 +1030,54 @@ server <- function(input, output, session) {
                       type = "message")
   })
 
+  # ---- Clock sync: phone/camera times -> estimated ACC offset ----
+  # shortcut: clock times are seconds-of-day, so recordings spanning midnight
+  # give wrong offsets; switch to full date-times if that ever happens.
+  parse_clock <- function(x) {
+    if (is.null(x) || !nzchar(trimws(x))) return(NA_real_)
+    p <- suppressWarnings(as.numeric(strsplit(trimws(x), ":")[[1]]))
+    if (length(p) != 3 || anyNA(p)) return(NA_real_)
+    sum(p * c(3600, 60, 1))
+  }
+  stopifnot(parse_clock("01:00:30.5") == 3630.5, is.na(parse_clock("1:30")), is.na(parse_clock("")))
+
+  syncEstimate <- reactive({
+    act <- parse_clock(input$syncActivation)
+    phone_at_frame <- parse_clock(input$syncPhoneAtFrame)
+    video_start <- parse_clock(input$syncVideoStart)
+    # Phone time at track frame 0: phone-in-video sync wins, camera start is the fallback
+    phone_frame0 <- if (!is.na(phone_at_frame) && !is.na(input$syncFrame)) {
+      phone_at_frame - input$syncFrame / 60
+    } else video_start
+    list(act = act, phone_frame0 = phone_frame0, video_start = video_start,
+         from_phone = !is.na(phone_at_frame) && !is.na(input$syncFrame),
+         offset = act + input$syncDelay - phone_frame0)
+  })
+
+  output$syncSummary <- renderText({
+    s <- syncEstimate()
+    fmt <- function(sec) if (is.na(sec)) "?" else sprintf("%02d:%02d:%06.3f", sec %/% 3600, (sec %% 3600) %/% 60, sec %% 60)
+    lines <- c(
+      paste0("Track frame 0 (phone time): ", fmt(s$phone_frame0),
+             if (s$from_phone) " [from phone in video]" else if (!is.na(s$video_start)) " [from camera start]" else ""),
+      paste0("Est. ACC start (phone time): ", fmt(s$act + input$syncDelay)),
+      paste0("Est. offset: ", if (is.na(s$offset)) "need activation + (sync frame or video start)" else paste0(round(s$offset, 2), " s"))
+    )
+    if (s$from_phone && !is.na(s$video_start)) {
+      lines <- c(lines, paste0("Camera clock - phone clock: ", round(s$video_start - s$phone_frame0, 2), " s"))
+    }
+    paste(lines, collapse = "\n")
+  })
+
+  observeEvent(input$syncApply, {
+    off <- syncEstimate()$offset
+    if (is.na(off)) {
+      showNotification("Clock sync: need activation time plus a sync frame/phone time or video start.", type = "warning")
+      return(invisible(NULL))
+    }
+    updateNumericInput(session, "accOffset", value = round(off, 2))
+  })
+
   # Interactive (plotly) so the alignment can be checked by zooming in on
   # individual flights: drag to box-zoom, use the range slider under the
   # x-axis to pan, double-click to reset. `uirevision` keeps the current
@@ -1031,7 +1094,7 @@ server <- function(input, output, session) {
       filter(keypoint %in% input$keypoint) %>%
       group_by(frame) %>%
       summarise(speed = mean(speed, na.rm = TRUE), .groups = "drop") %>%
-      mutate(time_s = frame / 30, y_norm = speed / max(speed, na.rm = TRUE))
+      mutate(time_s = frame / 60, y_norm = speed / max(speed, na.rm = TRUE))
 
     # Break the speed line where the track is out of view (missing frames),
     # instead of drawing a straight line across the gap -- easier to see
@@ -1040,7 +1103,7 @@ server <- function(input, output, session) {
     if (length(gap_frames) > 0) {
       track_speed <- bind_rows(track_speed,
                                tibble(frame = gap_frames, speed = NA_real_,
-                                      time_s = gap_frames / 30, y_norm = NA_real_)) %>%
+                                      time_s = gap_frames / 60, y_norm = NA_real_)) %>%
         arrange(frame)
     }
 
@@ -1084,14 +1147,14 @@ server <- function(input, output, session) {
   output$downloadAccAligned <- downloadHandler(
     filename = function() paste0("acc_aligned_", Sys.Date(), ".csv"),
     content = function(file) {
-      df <- accAligned() %>% mutate(frame_equiv = time_aligned_s * 30)
+      df <- accAligned() %>% mutate(frame_equiv = time_aligned_s * 60)
       write.csv(df, file, row.names = FALSE)
     }
   )
 
   # ---- Merged ACC <-> 3D exports ----
   # Both exports are for one tagged individual (accTrackId) and use track
-  # time = frame / 30 against ACC time_aligned_s (current offset + corrected
+  # time = frame / 60 against ACC time_aligned_s (current offset + corrected
   # sampling rate). Positions are in m, velocities in m/s, acceleration in
   # m/s^2; y is height, x/z is the ground plane.
 
@@ -1133,7 +1196,7 @@ server <- function(input, output, session) {
       group_by(frame) %>%
       summarise(x = mean(x), y = mean(y), z = mean(z), n_keypoints = n(), .groups = "drop") %>%
       arrange(frame) %>%
-      mutate(t_s = frame / 30)
+      mutate(t_s = frame / 60)
     bind_cols(ref, irregular_kinematics(ref$t_s, ref$x, ref$y, ref$z, input$accMaxGap))
   })
 
@@ -1151,12 +1214,12 @@ server <- function(input, output, session) {
     validate(need(nrow(acc) > 0, "No aligned ACC samples fall within the tracked time span."))
 
     m <- interp_irregular(ref$t_s, ref[, c("x", "y", "z", "vx", "vy", "vz", "track_accel")],
-                          acc$time_aligned_s, max_gap = input$accMaxGap, nearest_tol = 0.5 / 30)
+                          acc$time_aligned_s, max_gap = input$accMaxGap, nearest_tol = 0.5 / 60)
     near <- m$nearest_track_idx
     matched <- !is.na(m$track_match)
 
     bind_cols(acc, tibble(
-      frame_equiv               = acc$time_aligned_s * 30,
+      frame_equiv               = acc$time_aligned_s * 60,
       track_id                  = input$accTrackId,
       track_reference           = ifelse(input$accRefKeypoint == ".centroid", "centroid", input$accRefKeypoint),
       track_match               = m$track_match,
@@ -1202,7 +1265,7 @@ server <- function(input, output, session) {
 
     pts <- taggedPoints() %>%
       select(id, keypoint, frame, x, y, z) %>%
-      mutate(t_s = frame / 30) %>%
+      mutate(t_s = frame / 60) %>%
       arrange(keypoint, frame) %>%
       group_by(keypoint) %>%
       group_modify(~ bind_cols(.x, irregular_kinematics(.x$t_s, .x$x, .x$y, .x$z, max_gap))) %>%
@@ -1227,7 +1290,7 @@ server <- function(input, output, session) {
     win <- acc_summary(pts$t_s - half_w, pts$t_s + half_w, "accwin")
     win[["accwin_VeDBA_sum"]] <- NULL
 
-    half_frame <- 0.5 / 30
+    half_frame <- 0.5 / 60
     lo_half <- pmin(ifelse(is.na(pts$dt_prev_s), half_frame, pts$dt_prev_s / 2), max_gap / 2)
     hi_half <- pmin(ifelse(is.na(pts$dt_next_s), half_frame, pts$dt_next_s / 2), max_gap / 2)
     int <- acc_summary(pts$t_s - lo_half, pts$t_s + hi_half, "accint")
