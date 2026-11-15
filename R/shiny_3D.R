@@ -139,6 +139,126 @@ flea_preprocess <- function(data,
   data
 }
 
+# ACC metrics that can be overlaid on the 3D tracks once an ACC file is
+# imported and aligned (Accelerometer tab). Names are the UI labels, values
+# are flea_preprocess() output columns; on the track they appear as
+# "acc_<column>" (per-frame means of the aligned ACC samples). is_flying
+# becomes the fraction of ACC samples in that frame flagged as flying.
+acc_metric_choices <- c(
+  "ACC VeDBA (g)"            = "VeDBA",
+  "ACC ODBA (g)"             = "ODBA",
+  "ACC VM (g)"               = "VM",
+  "ACC ENMO (g)"             = "ENMO",
+  "ACC VeSBA (g)"            = "VeSBA",
+  "ACC pitch (deg)"          = "pitch",
+  "ACC roll (deg)"           = "roll",
+  "ACC yaw (deg)"            = "yaw",
+  "ACC rolling var (PC1)"    = "rolling_var_PC",
+  "ACC flying (fraction)"    = "is_flying"
+)
+acc_track_cols <- setNames(paste0("acc_", acc_metric_choices), names(acc_metric_choices))
+
+# ---- Helpers for the merged ACC <-> 3D exports ----
+# Track points are irregularly spaced in time (dropped frames, out-of-view
+# gaps, filtering), so everything below works on actual timestamps rather
+# than sample counts, and refuses to bridge gaps longer than `max_gap` s.
+
+# Velocity / speed / track acceleration for one irregularly sampled series
+# (t sorted, unique). Central difference over the real neighbour spacing
+# when both neighbours are within max_gap, one-sided when only one is,
+# NA when the point is isolated. Height is y; the ground plane is x/z.
+irregular_kinematics <- function(t, x, y, z, max_gap) {
+  n <- length(t)
+  t_prev <- c(NA, t[-n]); t_next <- c(t[-1], NA)
+  dt_prev <- t - t_prev;  dt_next <- t_next - t
+  ok_prev <- !is.na(dt_prev) & dt_prev <= max_gap + 1e-9
+  ok_next <- !is.na(dt_next) & dt_next <= max_gap + 1e-9
+  deriv <- function(v) {
+    v_prev <- c(NA, v[-n]); v_next <- c(v[-1], NA)
+    out <- rep(NA_real_, n)
+    both <- ok_prev & ok_next
+    out[both] <- (v_next[both] - v_prev[both]) / (t_next[both] - t_prev[both])
+    p <- ok_prev & !ok_next
+    out[p] <- (v[p] - v_prev[p]) / dt_prev[p]
+    q <- ok_next & !ok_prev
+    out[q] <- (v_next[q] - v[q]) / dt_next[q]
+    out
+  }
+  vx <- deriv(x); vy <- deriv(y); vz <- deriv(z)
+  speed <- sqrt(vx^2 + vy^2 + vz^2)
+  data.frame(dt_prev_s = dt_prev, dt_next_s = dt_next,
+             vx = vx, vy = vy, vz = vz,
+             speed_3d = speed,
+             speed_horizontal = sqrt(vx^2 + vz^2),
+             vertical_speed = vy,
+             heading_xz_deg = atan2(vz, vx) * 180 / pi,
+             track_accel = deriv(speed))
+}
+
+# Interpolates columns of `vals` (sampled at sorted, unique times t) onto
+# query times tq. Linear between the bracketing track points only when they
+# are <= max_gap apart; otherwise falls back to the nearest point if it is
+# within nearest_tol; otherwise NA. Returns the interpolated columns plus
+# how each value was obtained, the bracketing gap and distance to the
+# nearest track point, so irregular coverage is visible per row.
+interp_irregular <- function(t, vals, tq, max_gap, nearest_tol) {
+  n <- length(t)
+  i <- findInterval(tq, t)
+  il <- ifelse(i >= 1, i, NA_integer_)      # track point at/before tq
+  ir <- ifelse(i < n, i + 1L, NA_integer_)  # track point after tq
+  tl <- t[il]; tr <- t[ir]
+  gap <- tr - tl
+  can_interp <- !is.na(gap) & gap <= max_gap + 1e-9 & gap > 0
+  w <- (tq - tl) / gap
+  dl <- tq - tl; dr <- tr - tq
+  near_idx <- ifelse(is.na(dr) | (!is.na(dl) & dl <= dr), il, ir)
+  dnear <- abs(tq - t[near_idx])
+  use_near <- !can_interp & !is.na(dnear) & dnear <= nearest_tol
+  out <- as.data.frame(lapply(vals, function(v) {
+    r <- rep(NA_real_, length(tq))
+    r[can_interp] <- v[il[can_interp]] * (1 - w[can_interp]) + v[ir[can_interp]] * w[can_interp]
+    r[use_near] <- v[near_idx[use_near]]
+    r
+  }))
+  out$track_match <- ifelse(can_interp, "interpolated", ifelse(use_near, "nearest", NA_character_))
+  out$track_bracket_gap_s <- gap
+  out$dt_to_nearest_track_s <- dnear
+  out$nearest_track_idx <- near_idx
+  out
+}
+
+# Summary stats of ACC series v (at sorted times t) within half-open time
+# windows [lo, hi). Cumulative sums make it O(n + windows) even for long
+# 100 Hz recordings; max is done per window (windows are short).
+window_stats <- function(t, v, lo, hi, prefix, with_sd_max = FALSE) {
+  ok <- !is.na(v)
+  v0 <- ifelse(ok, v, 0)
+  cs_n <- c(0, cumsum(ok)); cs <- c(0, cumsum(v0)); cs2 <- c(0, cumsum(v0^2))
+  a <- findInterval(lo, t, left.open = TRUE)  # number of samples < lo
+  b <- findInterval(hi, t, left.open = TRUE)  # number of samples < hi
+  nn <- cs_n[b + 1] - cs_n[a + 1]
+  s  <- cs[b + 1] - cs[a + 1]
+  m  <- ifelse(nn > 0, s / nn, NA_real_)
+  out <- list()
+  out[[paste0(prefix, "_mean")]] <- m
+  if (with_sd_max) {
+    s2 <- cs2[b + 1] - cs2[a + 1]
+    out[[paste0(prefix, "_sd")]] <- ifelse(nn > 1, sqrt(pmax((s2 - nn * m^2) / (nn - 1), 0)), NA_real_)
+    out[[paste0(prefix, "_max")]] <- vapply(seq_along(a), function(k) {
+      if (b[k] <= a[k]) return(NA_real_)
+      x <- v[(a[k] + 1):b[k]]
+      if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+    }, numeric(1))
+    out[[paste0(prefix, "_sum")]] <- ifelse(nn > 0, s, NA_real_)
+  }
+  as.data.frame(out)
+}
+
+# Number of ACC samples (any value) in each [lo, hi) window.
+window_count <- function(t, lo, hi) {
+  findInterval(hi, t, left.open = TRUE) - findInterval(lo, t, left.open = TRUE)
+}
+
 # Shiny's default upload cap is 5MB, which some FleaTag ACC exports and
 # longer track CSVs exceed; raise it to 200MB for both fileInput()s.
 options(shiny.maxRequestSize = 200 * 1024^2)
@@ -152,7 +272,10 @@ ui <- fluidPage(
       numericInput("window", "frame Window", value = 300, min = 1),
       selectInput("keypoint", "keypoints", choices = NULL, multiple = TRUE),
       selectInput("colorField", "Color by:",
-                  choices = c("frame", "Speed", "TurnAngle", "Heading", "Keypoint")),
+                  choices = list("Track" = c("frame", "Speed", "TurnAngle", "Heading", "Keypoint"),
+                                 "Accelerometer (after import + alignment)" = names(acc_metric_choices))),
+      selectInput("accOverlayMetric", "ACC overlay on timeline:",
+                  choices = c("None", names(acc_metric_choices)), selected = "None"),
       radioButtons("units", "Display units", choices = c("m", "mm"),
                    selected = "m", inline = TRUE),
       checkboxInput("showSkeleton", "Connect keypoints at current frame (skeleton)", FALSE),
@@ -242,10 +365,40 @@ ui <- fluidPage(
                               "(gaps where the track is out of view are ignored, same as BORIS) to ",
                               "set a starting offset. Then nudge offset/sampling rate by hand until the ",
                               "ACC flight signal (red points) lines up with track speed (black line)."),
+                     helpText("Once aligned, ACC metrics are averaged per track frame and can be used in ",
+                              "the sidebar's 'Color by' (XY/XZ/YZ/3D views, GIF export) and ",
+                              "'ACC overlay on timeline'. They update live as offset/sampling rate change, ",
+                              "and are included in the filtered-data CSV download."),
                      downloadButton("downloadAccAligned", "Export aligned ACC data (CSV)")
                    )
                  ),
-                 plotOutput("accAlignPlot", height = "400px"))
+                 plotlyOutput("accAlignPlot", height = "500px"),
+                 hr(),
+                 h4("Merged ACC + 3D exports"),
+                 fluidRow(
+                   column(6,
+                     selectInput("accTrackId", "Tagged individual (track id)", choices = NULL),
+                     selectInput("accRefKeypoint", "Reference position for ACC samples",
+                                 choices = c("Centroid of selected keypoints" = ".centroid")),
+                     numericInput("accMaxGap", "Max track gap to interpolate/differentiate across (s)",
+                                  value = 0.2, min = 0.01, step = 0.05),
+                     checkboxInput("accExportSpanOnly", "ACC export: only samples within the tracked time span", TRUE)
+                   ),
+                   column(6,
+                     numericInput("accSummaryWindow", "Fixed ACC summary window centred on each 3D point (s)",
+                                  value = 0.2, min = 0.01, step = 0.05),
+                     helpText("ACC samples + 3D: every aligned ACC sample with the reference track's position, ",
+                              "speed, vertical/horizontal speed, heading and track acceleration, interpolated ",
+                              "in time only across track gaps <= the max gap (else nearest point within half ",
+                              "a frame, else NA). track_match / track_bracket_gap_s say how each row was matched."),
+                     helpText("3D points + ACC: every point of the tagged individual (selected keypoints) with ",
+                              "ACC summaries in (a) a fixed window centred on the point and (b) the point's own ",
+                              "interval (midpoint to previous/next point, capped at half the max gap), which ",
+                              "adapts to irregular spacing and doesn't double-count samples between points."),
+                     downloadButton("downloadAccAnnotated", "ACC samples + 3D track (CSV)"),
+                     downloadButton("downloadPointsAnnotated", "3D points + ACC summaries (CSV)")
+                   )
+                 ))
       )
     )
   )
@@ -462,7 +615,8 @@ server <- function(input, output, session) {
            "Speed" = "speed",
            "TurnAngle" = "TurnAngle",
            "Heading" = "heading",
-           "Keypoint" = "keypoint")
+           "Keypoint" = "keypoint",
+           unname(acc_track_cols[input$colorField]))
   })
 
   is_discrete_color <- reactive(input$colorField == "Keypoint")
@@ -482,7 +636,7 @@ server <- function(input, output, session) {
   # `filtered()` narrows it further to a single trailing window for the 2D
   # plots, skeleton, summary table, and GIF export.
   spatialFiltered <- reactive({
-    df <- data()
+    df <- trackData()
     req(df, input$keypoint)
 
     df <- df %>%
@@ -537,6 +691,12 @@ server <- function(input, output, session) {
     df <- filtered()
     vals <- df[[color_col()]]
     req(length(vals) > 0)
+    if (startsWith(color_col(), "acc_")) {
+      validate(need(any(is.finite(vals)),
+                    paste("No ACC values for the shown frames. Upload and align a FleaTag file",
+                          "in the Accelerometer tab, or check that the offset puts the ACC",
+                          "recording over these frames.")))
+    }
     range(vals, na.rm = TRUE)
   })
 
@@ -723,8 +883,10 @@ server <- function(input, output, session) {
 
   accNativeSR <- reactive({
     raw <- accRaw()
-    sr <- suppressWarnings(as.numeric(raw$metadata$AccHz))
-    if (is.na(sr)) {
+    # CSV uploads have metadata = NA (atomic), where `$` would error -- fall
+    # through to inferring the rate from timestamps instead.
+    sr <- if (is.list(raw$metadata)) suppressWarnings(as.numeric(raw$metadata$AccHz)) else NA
+    if (length(sr) != 1 || is.na(sr)) {
       sr <- round(1 / mean(diff(raw$data$timeMilliseconds / 1000), na.rm = TRUE))
     }
     sr
@@ -744,6 +906,56 @@ server <- function(input, output, session) {
     df <- accProcessed()
     req(input$accNewSR)
     df %>% mutate(time_aligned_s = timeSeconds * (accNativeSR() / input$accNewSR) + input$accOffset)
+  })
+
+  # Aligned ACC metrics resampled onto the track's frame grid (frame =
+  # time_aligned_s * 30, the same track-time axis used by accAlignPlot).
+  # ACC usually samples faster than 30 fps, so each frame gets the mean of
+  # the ACC samples that fall in it; if it samples slower, frames between
+  # ACC samples are linearly interpolated. Frames outside the ACC recording
+  # stay NA. Returns NULL (no overlay) until an ACC file is loaded/aligned,
+  # so the track views keep working without one.
+  accFrameMetrics <- reactive({
+    if (is.null(input$accFile) || !isTruthy(input$accNewSR)) return(NULL)
+    acc <- tryCatch(accAligned(), error = function(e) NULL)
+    if (is.null(acc)) return(NULL)
+    acc <- acc %>% filter(!is.na(time_aligned_s))
+    if (nrow(acc) == 0) return(NULL)
+
+    src <- intersect(unname(acc_metric_choices), names(acc))
+    binned <- acc %>%
+      mutate(is_flying = as.numeric(is_flying),
+             frame = round(time_aligned_s * 30)) %>%
+      group_by(frame) %>%
+      summarise(across(all_of(src), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+      mutate(across(all_of(src), ~ ifelse(is.nan(.x), NA_real_, .x)))
+
+    frames <- seq(min(binned$frame), max(binned$frame))
+    out <- data.frame(frame = frames)
+    for (col in src) {
+      ok <- !is.na(binned[[col]])
+      out[[paste0("acc_", col)]] <- if (sum(ok) >= 2) {
+        approx(binned$frame[ok], binned[[col]][ok], xout = frames, rule = 1)$y
+      } else {
+        NA_real_
+      }
+    }
+    out
+  })
+
+  # Track data with the per-frame ACC metrics joined on. Without an ACC file
+  # the acc_* columns are all NA, so the colour options still exist (and
+  # explain themselves via get_color_range()) rather than erroring.
+  trackData <- reactive({
+    df <- data()
+    am <- accFrameMetrics()
+    if (is.null(am)) {
+      for (col in acc_track_cols) df[[col]] <- NA_real_
+      return(df)
+    }
+    df <- df %>% left_join(am, by = "frame")
+    for (col in setdiff(acc_track_cols, names(df))) df[[col]] <- NA_real_
+    df
   })
 
   # Rough auto-align: cross-correlate ACC "is_flying" bouts against track
@@ -803,7 +1015,12 @@ server <- function(input, output, session) {
                       type = "message")
   })
 
-  output$accAlignPlot <- renderPlot({
+  # Interactive (plotly) so the alignment can be checked by zooming in on
+  # individual flights: drag to box-zoom, use the range slider under the
+  # x-axis to pan, double-click to reset. `uirevision` keeps the current
+  # zoom when offset / sampling rate / vertical offset change, so you can
+  # nudge the alignment while staying zoomed in on one bout.
+  output$accAlignPlot <- renderPlotly({
     validate(need(input$accFile, "Upload a FleaTag ACC file to align."))
     acc <- accAligned()
 
@@ -816,6 +1033,17 @@ server <- function(input, output, session) {
       summarise(speed = mean(speed, na.rm = TRUE), .groups = "drop") %>%
       mutate(time_s = frame / 30, y_norm = speed / max(speed, na.rm = TRUE))
 
+    # Break the speed line where the track is out of view (missing frames),
+    # instead of drawing a straight line across the gap -- easier to see
+    # which ACC flights fall in untracked stretches once zoomed in.
+    gap_frames <- track_speed$frame[which(diff(track_speed$frame) > 1)] + 0.5
+    if (length(gap_frames) > 0) {
+      track_speed <- bind_rows(track_speed,
+                               tibble(frame = gap_frames, speed = NA_real_,
+                                      time_s = gap_frames / 30, y_norm = NA_real_)) %>%
+        arrange(frame)
+    }
+
     # Vertical offset is display-only: shifts the ACC band up/down so it can
     # be read as its own row instead of overlapping the track-speed line,
     # while both still share the same x-axis (time) for lining up in time.
@@ -824,13 +1052,33 @@ server <- function(input, output, session) {
       filter(is_flying) %>%
       mutate(y_norm = VeDBA / max(VeDBA, na.rm = TRUE) + yoff)
 
-    ggplot() +
-      geom_hline(yintercept = yoff, color = "firebrick", linetype = "dotted", linewidth = 0.3) +
-      geom_line(data = track_speed, aes(x = time_s, y = y_norm), color = "black") +
-      geom_point(data = acc_flying, aes(x = time_aligned_s, y = y_norm), color = "firebrick", alpha = 0.3) +
-      labs(x = "Track time (s)", y = "Normalized speed (black) / VeDBA (red, offset)",
-           title = "Black = track speed | Red = ACC VeDBA while flying (drag the vertical offset slider to separate the two)") +
-      theme_minimal()
+    plot_ly() %>%
+      add_lines(data = track_speed, x = ~time_s, y = ~y_norm,
+                name = "Track speed", connectgaps = FALSE,
+                line = list(color = "black", width = 1.5),
+                text = ~sprintf("t = %.2f s (frame %.0f)<br>speed = %.3f m/s", time_s, frame, speed),
+                hovertemplate = "%{text}<extra></extra>") %>%
+      # WebGL markers: ACC recordings can be hundreds of thousands of points,
+      # which SVG scatter would make sluggish to zoom/pan.
+      add_trace(data = acc_flying, x = ~time_aligned_s, y = ~y_norm,
+                type = "scattergl", mode = "markers",
+                name = "ACC VeDBA (flying)",
+                marker = list(color = "firebrick", size = 4, opacity = 0.35),
+                customdata = ~VeDBA,
+                hovertemplate = paste0("t = %{x:.2f} s<br>",
+                                       "VeDBA = %{customdata:.3f} g<extra></extra>")) %>%
+      layout(
+        title = list(text = "Black = track speed | Red = ACC VeDBA while flying", font = list(size = 13)),
+        xaxis = list(title = "Track time (s)", rangeslider = list(visible = TRUE, thickness = 0.08)),
+        yaxis = list(title = "Normalized speed / VeDBA (offset)", fixedrange = FALSE),
+        shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1,
+                           yref = "y", y0 = yoff, y1 = yoff,
+                           line = list(color = "firebrick", dash = "dot", width = 1))),
+        legend = list(orientation = "h", x = 0, y = 1.08),
+        hovermode = "closest",
+        uirevision = "accAlign"
+      ) %>%
+      config(scrollZoom = TRUE)
   })
 
   output$downloadAccAligned <- downloadHandler(
@@ -839,6 +1087,178 @@ server <- function(input, output, session) {
       df <- accAligned() %>% mutate(frame_equiv = time_aligned_s * 30)
       write.csv(df, file, row.names = FALSE)
     }
+  )
+
+  # ---- Merged ACC <-> 3D exports ----
+  # Both exports are for one tagged individual (accTrackId) and use track
+  # time = frame / 30 against ACC time_aligned_s (current offset + corrected
+  # sampling rate). Positions are in m, velocities in m/s, acceleration in
+  # m/s^2; y is height, x/z is the ground plane.
+
+  observe({
+    ids <- sort(unique(data()$id))
+    updateSelectInput(session, "accTrackId", choices = ids, selected = ids[1])
+  })
+
+  observe({
+    kps <- req(input$keypoint)
+    cur <- isolate(input$accRefKeypoint)
+    updateSelectInput(session, "accRefKeypoint",
+                      choices = c("Centroid of selected keypoints" = ".centroid", setNames(kps, kps)),
+                      selected = if (isTRUE(cur %in% kps)) cur else ".centroid")
+  })
+
+  # Track points of the tagged individual, selected keypoints only.
+  taggedPoints <- reactive({
+    req(input$accTrackId, input$keypoint)
+    df <- data() %>%
+      filter(as.character(id) == input$accTrackId, keypoint %in% input$keypoint,
+             !is.na(x), !is.na(y), !is.na(z))
+    validate(need(nrow(df) > 0, "No track points for the chosen individual / keypoints."))
+    df
+  })
+
+  # One reference position per frame (a single keypoint, or the centroid of
+  # the selected keypoints present in that frame -- n_keypoints records how
+  # many, since the centroid shifts when keypoints drop out), plus
+  # gap-aware kinematics on its irregular timestamps.
+  refTrack <- reactive({
+    req(input$accMaxGap > 0)
+    df <- taggedPoints()
+    if (!identical(input$accRefKeypoint, ".centroid")) {
+      df <- df %>% filter(keypoint == input$accRefKeypoint)
+      validate(need(nrow(df) > 0, "Reference keypoint has no points for this individual."))
+    }
+    ref <- df %>%
+      group_by(frame) %>%
+      summarise(x = mean(x), y = mean(y), z = mean(z), n_keypoints = n(), .groups = "drop") %>%
+      arrange(frame) %>%
+      mutate(t_s = frame / 30)
+    bind_cols(ref, irregular_kinematics(ref$t_s, ref$x, ref$y, ref$z, input$accMaxGap))
+  })
+
+  accSorted <- reactive({
+    accAligned() %>% filter(!is.na(time_aligned_s)) %>% arrange(time_aligned_s)
+  })
+
+  # Export 1: every aligned ACC sample annotated with the reference track.
+  accAnnotated <- reactive({
+    acc <- accSorted()
+    ref <- refTrack()
+    if (isTRUE(input$accExportSpanOnly)) {
+      acc <- acc %>% filter(time_aligned_s >= min(ref$t_s), time_aligned_s <= max(ref$t_s))
+    }
+    validate(need(nrow(acc) > 0, "No aligned ACC samples fall within the tracked time span."))
+
+    m <- interp_irregular(ref$t_s, ref[, c("x", "y", "z", "vx", "vy", "vz", "track_accel")],
+                          acc$time_aligned_s, max_gap = input$accMaxGap, nearest_tol = 0.5 / 30)
+    near <- m$nearest_track_idx
+    matched <- !is.na(m$track_match)
+
+    bind_cols(acc, tibble(
+      frame_equiv               = acc$time_aligned_s * 30,
+      track_id                  = input$accTrackId,
+      track_reference           = ifelse(input$accRefKeypoint == ".centroid", "centroid", input$accRefKeypoint),
+      track_match               = m$track_match,
+      track_bracket_gap_s       = m$track_bracket_gap_s,
+      dt_to_nearest_track_s     = m$dt_to_nearest_track_s,
+      track_nearest_frame       = ref$frame[near],
+      track_n_keypoints         = ifelse(matched, ref$n_keypoints[near], NA_integer_),
+      track_x_m                 = m$x,
+      track_y_m                 = m$y,
+      track_z_m                 = m$z,
+      track_vx_ms               = m$vx,
+      track_vy_ms               = m$vy,
+      track_vz_ms               = m$vz,
+      # Speed/heading from the interpolated velocity vector (not interpolated
+      # directly) so they stay consistent with it and heading doesn't wrap.
+      track_speed_3d_ms         = sqrt(m$vx^2 + m$vy^2 + m$vz^2),
+      track_speed_horizontal_ms = sqrt(m$vx^2 + m$vz^2),
+      track_vertical_speed_ms   = m$vy,
+      track_heading_xz_deg      = atan2(m$vz, m$vx) * 180 / pi,
+      track_accel_ms2           = m$track_accel
+    ))
+  })
+
+  # Export 2: every 3D point of the tagged individual annotated with ACC
+  # summaries. Two windows per point:
+  #  - accwin_*: fixed width (accSummaryWindow) centred on the point --
+  #    comparable across points regardless of spacing (may overlap).
+  #  - accint_*: the point's own interval, from the midpoint to the previous
+  #    point to the midpoint to the next point (same id+keypoint), each half
+  #    capped at max_gap/2 (half a frame at series ends). Intervals tile
+  #    time without overlap, so accint_VeDBA_integral_gs sums correctly
+  #    across points however irregularly they are spaced.
+  # _n / _coverage give the ACC samples found vs expected at the corrected
+  # sampling rate, so partially covered windows can be filtered out.
+  pointsAnnotated <- reactive({
+    req(input$accMaxGap > 0, input$accSummaryWindow > 0, input$accNewSR > 0)
+    acc <- accSorted()
+    validate(need(nrow(acc) > 0, "No aligned ACC samples."))
+    max_gap <- input$accMaxGap
+    sr <- input$accNewSR
+    ta <- acc$time_aligned_s
+    acc$flying <- as.numeric(acc$is_flying)
+
+    pts <- taggedPoints() %>%
+      select(id, keypoint, frame, x, y, z) %>%
+      mutate(t_s = frame / 30) %>%
+      arrange(keypoint, frame) %>%
+      group_by(keypoint) %>%
+      group_modify(~ bind_cols(.x, irregular_kinematics(.x$t_s, .x$x, .x$y, .x$z, max_gap))) %>%
+      ungroup() %>%
+      mutate(gap_before = is.na(dt_prev_s) | dt_prev_s > max_gap + 1e-9,
+             gap_after  = is.na(dt_next_s) | dt_next_s > max_gap + 1e-9)
+
+    acc_summary <- function(lo, hi, prefix) {
+      n <- window_count(ta, lo, hi)
+      head <- tibble(lo, hi, n, n / ((hi - lo) * sr))
+      names(head) <- paste0(prefix, c("_start_s", "_end_s", "_n", "_coverage"))
+      ved <- window_stats(ta, acc$VeDBA, lo, hi, paste0(prefix, "_VeDBA"), with_sd_max = TRUE)
+      mean_cols <- intersect(c("ODBA", "VM", "ENMO", "VeSBA", "pitch", "roll", "yaw",
+                               "rolling_var_PC", "accX_g", "accY_g", "accZ_g"), names(acc))
+      means <- lapply(mean_cols, function(col) window_stats(ta, acc[[col]], lo, hi, paste0(prefix, "_", col)))
+      fly <- window_stats(ta, acc$flying, lo, hi, paste0(prefix, "_flying"))
+      names(fly) <- paste0(prefix, "_flying_frac")
+      bind_cols(head, ved, bind_cols(means), fly)
+    }
+
+    half_w <- input$accSummaryWindow / 2
+    win <- acc_summary(pts$t_s - half_w, pts$t_s + half_w, "accwin")
+    win[["accwin_VeDBA_sum"]] <- NULL
+
+    half_frame <- 0.5 / 30
+    lo_half <- pmin(ifelse(is.na(pts$dt_prev_s), half_frame, pts$dt_prev_s / 2), max_gap / 2)
+    hi_half <- pmin(ifelse(is.na(pts$dt_next_s), half_frame, pts$dt_next_s / 2), max_gap / 2)
+    int <- acc_summary(pts$t_s - lo_half, pts$t_s + hi_half, "accint")
+    int[["accint_VeDBA_integral_gs"]] <- int[["accint_VeDBA_sum"]] / sr
+    int[["accint_VeDBA_sum"]] <- NULL
+
+    pts %>%
+      rename(x_m = x, y_m = y, z_m = z, vx_ms = vx, vy_ms = vy, vz_ms = vz,
+             speed_3d_ms = speed_3d, speed_horizontal_ms = speed_horizontal,
+             vertical_speed_ms = vertical_speed, track_accel_ms2 = track_accel) %>%
+      bind_cols(win, int)
+  })
+
+  # data.table::fwrite when available -- much faster than write.csv for
+  # ACC-length (100 Hz, hours) exports.
+  write_csv_fast <- function(df, file) {
+    if (requireNamespace("data.table", quietly = TRUE)) {
+      data.table::fwrite(df, file)
+    } else {
+      write.csv(df, file, row.names = FALSE)
+    }
+  }
+
+  output$downloadAccAnnotated <- downloadHandler(
+    filename = function() paste0("acc_with_3d_id", input$accTrackId, "_", Sys.Date(), ".csv"),
+    content = function(file) write_csv_fast(accAnnotated(), file)
+  )
+
+  output$downloadPointsAnnotated <- downloadHandler(
+    filename = function() paste0("3d_points_with_acc_id", input$accTrackId, "_", Sys.Date(), ".csv"),
+    content = function(file) write_csv_fast(pointsAnnotated(), file)
   )
 
   # Single-frame keypoint set used to draw the skeleton overlay
@@ -905,11 +1325,35 @@ server <- function(input, output, session) {
     req(df, input$keypoint)
     df <- df %>% filter(keypoint %in% input$keypoint)
     validate(need(nrow(df) > 0, "No data."))
-    ggplot(df, aes(x = frame, y = speed, color = factor(id))) +
+    p <- ggplot(df, aes(x = frame, y = speed, color = factor(id))) +
       geom_line(na.rm = TRUE) +
       geom_vline(xintercept = input$frame, linetype = "dashed") +
       labs(x = "frame", y = "speed (m/s)", color = "id") +
       theme_minimal()
+
+    # Optional ACC metric overlay (red), rescaled onto the speed axis with
+    # its real units on a secondary axis. x stays in frames, so brushing a
+    # range works the same with or without the overlay.
+    metric <- input$accOverlayMetric
+    if (!is.null(metric) && metric != "None") {
+      am <- accFrameMetrics()
+      col <- unname(acc_track_cols[metric])
+      if (!is.null(am) && col %in% names(am)) {
+        am <- am %>% filter(frame >= min(df$frame), frame <= max(df$frame))
+        v_rng <- suppressWarnings(range(am[[col]], na.rm = TRUE))
+        sp_max <- suppressWarnings(max(df$speed, na.rm = TRUE))
+        if (nrow(am) > 0 && all(is.finite(v_rng)) && is.finite(sp_max) && sp_max > 0) {
+          v_span <- if (diff(v_rng) > 0) diff(v_rng) else 1
+          am$y_overlay <- (am[[col]] - v_rng[1]) / v_span * sp_max
+          p <- p +
+            geom_line(data = am, aes(x = frame, y = y_overlay), inherit.aes = FALSE,
+                      color = "firebrick", alpha = 0.6, linewidth = 0.4, na.rm = TRUE) +
+            scale_y_continuous(sec.axis = sec_axis(~ . / sp_max * v_span + v_rng[1],
+                                                   name = metric))
+        }
+      }
+    }
+    p
   })
 
   # Shared prep for the 3D view: scaled/broken-up data, color range, and the
