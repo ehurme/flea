@@ -58,6 +58,13 @@ ep <- function(k) filter(warmup, rec == k)
 m9 <- ep("0919-Moth9-1444"); m4 <- ep("0920-Moth4-1549")
 drop <- warm_to$hz_end - warm_to$bout_wbf
 moth7 <- filter(recs, rec == "0919-Moth7-1242")
+
+# burst-length sensitivity (R/hawkmoth_sample_size.R)
+ss <- rd("sample_size_results.csv"); ss_lab <- rd("sample_size_labels.csv")
+ssa <- filter(ss, features == "all")
+ssr <- function(rt, nn, v) ssa[[v]][ssa$rate == rt & ssa$n == nn]
+# smallest burst reaching a recall / accuracy target
+first_n <- function(rt, v, target, d = ssa) { x <- filter(d, rate == rt) %>% arrange(n); x$n[which(x[[v]] >= target)[1]] }
 ```
 
 # Summary
@@ -146,6 +153,37 @@ warmup %>% left_join(warm_to %>% select(rec, episode, bout_wbf), by = c("rec", "
 Warm-up shows up in every recording except Moth7 (whose first 14 s are missing) and Moth8 (a disturbed start, "lost ball early on"). It is the "charging up" noted for the moths that did not fly (@fig-warm). In the long episodes the frequency rises slowly, by about `r f2(median(filter(warmup, duration_s >= 15)$hz_slope))` Hz/s (median for episodes ≥ 15 s), and the amplitude increases towards take-off. Moth9 is the clearest case: it shivered for ~90 s, rising from ~`r f0(min(m9$hz_start))` to ~`r f0(max(m9$hz_end))` Hz, and the first second of its flight was still at ~40 Hz before it settled at 29–30 Hz (@fig-ov9). Moth4 shivered for over a minute, reaching ~`r f0(max(m4$hz_end))` Hz, but never took off. Warm-up frequencies are therefore not limited to the flight range, and its upper end may say more about thoracic temperature than about flight.
 
 Short warm-up episodes at 1–1.5 g just before take-off are partly the moth beating its wings harder before it lifts off, and they are hard to tell apart from very weak flight. This applies especially to the 18 Sep recording, whose "warm-up" sits at ~1 g and 25–30 Hz, close to flight frequency.
+
+# How many samples per burst?
+
+Small tags for insects cannot record continuously for long: memory and battery limit them to short bursts. To see how short a burst can be and still separate the behaviours, each recording was cut into non-overlapping bursts of 4–512 consecutive samples, at the recorded 210 Hz and at 105 Hz (every second sample). Each burst was classified with a random forest trained on the other recordings (leave-one-recording-out).
+
+**Classes.** The labels come from the full-resolution segmentation above: *flight* (flight bouts), *warm-up* (inside a warm-up episode, with a 1-s dynamic SD of 0.15–1.8 g), *rest* (outside both, 1-s dynamic SD < 0.1 g) and *movement* (outside both, ≥ 0.15 g). Movement is mostly 0.15–1.8 g without a wingbeat peak, probably walking and handling. It makes up much of the non-flight time (`r f0(sum(ss_lab$movement))` s against `r f0(sum(ss_lab[["warm-up"]]))` s of warm-up and `r f0(sum(ss_lab$rest))` s of rest). A field tag records it as well, so it is kept as a class rather than dropped. Only bursts whose samples all carry one label are used, with at most 300 per class and recording.
+
+**Features.** All features are independent of tag orientation: log dynamic SD, jerk, static magnitude, the share of variance on the main axis, zero crossings of that axis per second, and the spectral peak with its sharpness. An "amplitude" model uses only dynamic SD and jerk.
+
+```{r}
+#| label: fig-ss
+#| fig-cap: "Burst-length sensitivity. Top left: balanced accuracy over the four classes (band = 95% bootstrap interval over recordings; dotted line = 0.95). Top right: recall per class. Middle: the main confusions. Bottom: log dynamic SD against zero-crossing rate for bursts of 8, 32 and 128 samples at 210 Hz."
+include_graphics("fig/hawkmoth/sample_size.png")
+```
+
+Recall per class and balanced accuracy, all features (n = samples per burst, s = burst duration):
+
+```{r ss-table}
+ssa %>% arrange(desc(rate), n) %>%
+  transmute(Rate = rate, n = n, s = f2(duration_s),
+            Rest = f2(recall_rest), Move = f2(recall_move), Warm = f2(recall_warm), Flight = f2(recall_flight),
+            `Bal. acc. (95% CI)` = paste0(f2(bacc), " (", f2(bacc_lo), "–", f2(bacc_hi), ")")) %>%
+  kable(format = "pipe", align = "lrrrrrrl")
+```
+
+- **Burst duration matters, not the number of samples.** 105 Hz with *n* samples performs like 210 Hz with 2*n* (@fig-ss). For these classes, halving the sampling rate and keeping the burst duration costs nothing. A 105 Hz tag stores half the samples for the same information.
+- **Flight is detected in very short bursts.** Flight recall is `r f2(ssr("210 Hz", 16, "recall_flight"))` at 0.08 s (16 samples at 210 Hz, 8 at 105 Hz: `r f2(ssr("105 Hz", 8, "recall_flight"))`) and ≥ 0.96 from 0.15 s on (32 or 16 samples), about four wingbeats. With 64 samples at 210 Hz, `r f1(100 * ssr("210 Hz", 64, "flight_as_warm"))`% of flight bursts are called warm-up and `r f1(100 * ssr("210 Hz", 64, "warm_as_flight"))`% of warm-up bursts flight. Amplitude alone is nearly as good as all features for flight.
+- **Rest is easy from ~0.3 s** (64 samples at 210 Hz, 32 at 105 Hz); in shorter bursts it is confused with low-amplitude movement.
+- **Warm-up is the hard class.** Its recall levels off around `r f2(max(filter(ssa, rate == "210 Hz")$recall_warm))`, and its errors are almost all with movement, not with flight or rest. Separating them needs the frequency features (shivering has a sharp 20–50 Hz peak, movement does not), which only work once a burst spans several cycles. The balanced accuracy over all four classes reaches 0.95 at about `r first_n("210 Hz", "bacc", 0.95)` samples at 210 Hz (`r f1(first_n("210 Hz", "bacc", 0.95) / 210)` s) and `r first_n("105 Hz", "bacc", 0.95)` samples at 105 Hz. The lower bootstrap limit never reaches 0.95, so this is a lower bound on what is needed.
+
+A practical design would be ~16 samples at 105 Hz (0.15 s) for flight vs. non-flight. Telling warm-up from other movement needs bursts of ~64–128 samples at 105 Hz (0.6–1.2 s), and even then about one warm-up burst in eight is called movement. These are optimistic: the reference labels come from the same accelerometer, there is no video, and there are only `r nrow(recs)` recordings, several of which have little rest. Long bursts also yield few windows (e.g. 10 rest bursts of 512 samples at 105 Hz), so the right end of the curves is noisy.
 
 # Caveats
 

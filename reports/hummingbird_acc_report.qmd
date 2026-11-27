@@ -104,6 +104,12 @@ ic <- function(w, m, col) int_cmp[[col]][int_cmp$window == w & int_cmp$metric ==
 ih <- function(w, col) int_high[[col]][int_high$window == w]
 int_clip_wild <- with(filter(int_win, setting == "wild"), 100 * mean(clip_frac > 0))
 int_clip_cap <- with(filter(int_win, setting == "captive"), 100 * mean(clip_frac > 0))
+# burst-length sensitivity (R/hummingbird_sample_size.R)
+ss <- rd(cap_dir, "sample_size_results.csv") %>% filter(features == "all")
+ssr <- function(rt, nn, v) ss[[v]][ss$rate == rt & ss$n == nn]
+# smallest burst with both recalls >= 0.95
+ss_both <- function(rt) { x <- filter(ss, rate == rt) %>% arrange(n); x$n[which(x$recall_flight >= 0.95 & x$recall_perched >= 0.95)[1]] }
+f2 <- function(x) formatC(x, format = "f", digits = 2)
 ```
 
 # Summary
@@ -362,6 +368,33 @@ include_graphics("fig/rf_roc_pr.png")
 include_graphics("fig/rf_partial_dependence.png")
 ```
 
+# How many samples per burst?
+
+Burst firmware trades burst length against battery and memory, so it matters how short a burst can be. The captive trials were cut into non-overlapping bursts of 4–512 samples at 210 Hz and at 105 Hz (the 210 Hz trials with every second sample, plus the native 105 Hz *S. cyanifrons* trials). Each burst whose samples all carry the same video state was classified as flight or perched by a random forest. Features are orientation-invariant: dynamic SD, jerk, static magnitude, main-axis share, zero-crossing rate and spectral peak. Cross-validation is leave-one-individual-out (`R/hummingbird_sample_size.R`; the same analysis as for the hawkmoths in the FleaTag moth report). Grooming and perched feeding were tried as a third class, "perched activity", but are labelled in only three high-rate birds and were never recognised in a held-out bird, so they count as perched here.
+
+```{r}
+#| label: fig-ss
+#| fig-cap: "Burst-length sensitivity, flight vs perched. Left: balanced accuracy (band = 95% bootstrap interval over birds; dotted verticals = wild burst lengths). Right: recall per class and the share of still-perch and perched-activity bursts called flight. Bottom: log dynamic SD against zero-crossing rate for 8, 32 and 128 samples at 210 Hz."
+include_graphics("fig/sample_size.png")
+```
+
+```{r ss-table}
+ss %>% arrange(desc(rate), n) %>%
+  transmute(Rate = rate, n = n, s = f2(duration_s), Birds = n_birds,
+            Flight = f2(recall_flight), Perched = f2(recall_perched),
+            `Active as flight` = f2(active_as_flight),
+            `Bal. acc. (95% CI)` = paste0(f2(bacc), " (", f2(bacc_lo), "–", f2(bacc_hi), ")")) %>%
+  kable(format = "pipe", align = "lrrrrrrl",
+        caption = "Flight vs perched by burst length (n = samples per burst, s = burst duration; Active as flight = grooming and perched-feeding bursts called flight), all features.")
+```
+
+- **Flight vs perching needs very few samples.** Flight and perched recall are both ≥ 0.95 from `r ss_both("210 Hz")` samples at 210 Hz (`r f2(ss_both("210 Hz") / 210)` s) and `r ss_both("105 Hz")` samples at 105 Hz (`r f2(ss_both("105 Hz") / 105)` s). Even 4 samples give `r f2(ssr("210 Hz", 4, "recall_flight"))` flight recall at 210 Hz. The limit at short bursts is still perching being called flight (`r f0(100 * ssr("210 Hz", 4, "still_as_flight"))`% at 4 samples, 210 Hz), probably head and body movements.
+- **Duration matters more than the number of samples.** As in the hawkmoths, 105 Hz with *n* samples does as well as or better than 210 Hz with 2*n*, so halving the rate and keeping the burst duration halves memory at no cost.
+- **Amplitude alone is enough.** Dynamic SD and jerk score the same as all features, because hummingbird flight (~3–5 g) and perching (< 0.3 g) are an order of magnitude apart (@fig-ss, bottom).
+- **The wild settings are generous.** At the wild burst lengths (62 samples at 210 Hz, 155 at 105 Hz) balanced accuracy is `r f2(ssr("210 Hz", 64, "bacc"))` and `r f2(ssr("105 Hz", 128, "bacc"))` (nearest tested lengths). For flight vs perched alone, bursts of 16–32 samples at 105 Hz would still reach `r f2(ssr("105 Hz", 16, "bacc"))`–`r f2(ssr("105 Hz", 32, "bacc"))` and allow several times more bursts per day or a longer deployment. The finer behaviours (hovering, perched activity) are not resolved at any length tested, so longer bursts only help them if more labels become available.
+
+These numbers are for captive birds in a small cage, where escape flight is strong. Weaker wild flight, such as slow hovering at flowers, would sit closer to perching and might need longer bursts.
+
 # Caveats and next steps
 
 - Wild burst data cover only ~`r f0(sum(bb_main$observed_min))` min of actual daytime recording in total; flight time is robust, flight counts and bout durations much less so.
@@ -371,4 +404,4 @@ include_graphics("fig/rf_partial_dependence.png")
 - About half of all flight windows hit the ±8 g sensor limit; a ±16 g setting would measure peak and chase accelerations properly.
 - Exact deployment coordinates would refine the solar timing slightly; the start time of AD006 should be checked.
 
-*Code: `R/hummingbird_activity_budget.R`, `R/hummingbird_captive_validation.R`, `R/hummingbird_captive_figures.R`, `R/hummingbird_behaviour_separability.R`, `R/hummingbird_flight_intensity.R` (shared classifiers and `burst_features()` in `R/flea_functions.R`); report source `reports/hummingbird_acc_report.qmd`.*
+*Code: `R/hummingbird_activity_budget.R`, `R/hummingbird_captive_validation.R`, `R/hummingbird_captive_figures.R`, `R/hummingbird_behaviour_separability.R`, `R/hummingbird_flight_intensity.R`, `R/hummingbird_sample_size.R` (shared classifiers and `burst_features()` in `R/flea_functions.R`); report source `reports/hummingbird_acc_report.qmd`.*

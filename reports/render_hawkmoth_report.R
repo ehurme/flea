@@ -11,7 +11,7 @@ out_dir <- "C:/Users/ehurme/Dropbox/MPI/Wingbeat/2024-Fall-Moth-Barn/Results/rep
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create("reports/fig/hawkmoth", recursive = TRUE, showWarnings = FALSE)
 
-figs <- c(file.path(res_dir, c("bouts.png", "within_bout.png", "cycles.png", "warmup.png")),
+figs <- c(file.path(res_dir, c("bouts.png", "within_bout.png", "cycles.png", "warmup.png", "sample_size.png")),
           list.files(res_dir, "^overview_.*\\.png$", full.names = TRUE))
 stopifnot(all(file.exists(figs)))
 file.copy(figs, "reports/fig/hawkmoth", overwrite = TRUE)

@@ -657,6 +657,41 @@ burst_features <- function(a, sr, band = c(15, 50), clip_g = 7.9) {
     row.names = NULL)
 }
 
+# Features of one short burst (a: n x 3 acceleration in g, n >= 4), for the
+# burst-length sensitivity analyses (R/hawkmoth_sample_size.R,
+# R/hummingbird_sample_size.R). All are orientation-invariant and defined for
+# any burst length; spectral features of very short bursts mostly measure
+# smoothness, as the zero-padded spectrum of a few samples is broad.
+#   log_dyn    log10 dynamic SD (sqrt of summed per-axis variances)
+#   log_jerk   log10 mean |difference between successive samples| x sr
+#   static_g   magnitude of the mean acceleration
+#   pc1_frac   share of the dynamic variance on the first principal axis
+#   zc_hz      upward zero crossings of the first-PC signal per second
+#   peak_hz    peak of the summed-axis spectrum (Hann taper, zero-padded FFT), 5 Hz-Nyquist
+#   peak_frac  share of the power >= 5 Hz within +-2 Hz of that peak
+short_burst_features <- function(a, sr, nfft = 512) {
+  n <- nrow(a)
+  m <- colMeans(a)
+  dyn <- sweep(a, 2, m)
+  vv <- colSums(dyn^2) / (n - 1)
+  ev <- eigen(crossprod(dyn) / (n - 1), symmetric = TRUE)
+  pc <- drop(dyn %*% ev$vectors[, 1])
+  zc <- sum(pc[-n] < 0 & pc[-1] >= 0)
+  h <- 0.5 - 0.5 * cos(2 * pi * (seq_len(n) - 1) / max(n - 1, 1))
+  pad <- matrix(0, nfft, 3); pad[seq_len(n), ] <- dyn * h
+  P <- rowSums(Mod(mvfft(pad))^2)[1:(nfft / 2 + 1)]
+  fr <- (0:(nfft / 2)) * sr / nfft
+  ok <- fr >= 5
+  f0 <- fr[ok][which.max(P[ok])]
+  c(log_dyn = log10(sqrt(sum(vv)) + 0.001),
+    log_jerk = log10(mean(sqrt(rowSums(diff(a)^2))) * sr + 0.001),
+    static_g = sqrt(sum(m^2)),
+    pc1_frac = ev$values[1] / sum(ev$values),
+    zc_hz = zc / (n / sr),
+    peak_hz = f0,
+    peak_frac = sum(P[ok & abs(fr - f0) <= 2]) / sum(P[ok]))
+}
+
 # BORIS labels of the captive hummingbird trials at video times v (s).
 # bb: events with columns behavior, start, stop, where Feed is already split
 # by its BORIS modifier into "Feed (hovering)" and "Feed (perched)" (see
